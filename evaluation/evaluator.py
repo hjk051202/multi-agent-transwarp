@@ -90,6 +90,7 @@ class EvalReport:
     results:          List[EvalResult]
     suite_id: str = ""
     regression_note: str = ""
+    dimensions: Dict[str, Any] = field(default_factory=dict)
 
     @property
     def evaluation_errors(self) -> int:
@@ -434,6 +435,8 @@ class EndToEndEvaluator:
                     "total": intent_metrics.get("total", 0),
                     "correct": intent_metrics.get("correct", 0),
                     "cases": intent_metrics.get("cases", []),
+                    "dimension": "intent",
+                    "question": f'意图识别批量用例（{intent_metrics.get("total", 0)} 条）',
                 },
             ))
 
@@ -474,7 +477,7 @@ class EndToEndEvaluator:
             regression_note = "检测到回归，保留此前有效基线"
 
         # 5. 优化建议
-        recommendations = self._recommendations(avg_scores, intent_metrics)
+        recommendations = self._recommendations(avg_scores, intent_metrics, results)
         failed_judges = sum(bool(r.metadata.get("judge_failed")) for r in results)
         if failed_judges:
             recommendations = [r for r in recommendations if r != "所有指标均达标，继续保持"]
@@ -487,6 +490,16 @@ class EndToEndEvaluator:
         if not results:
             recommendations = ["没有评测用例，未生成评分或更新基线"]
 
+        # 按错误类型聚合（意图 / 路由 / 工具 / 生成）
+        dimension_stats: Dict[str, Any] = {}
+        for item in results:
+            dim = (item.metadata or {}).get("dimension") or "other"
+            bucket = dimension_stats.setdefault(dim, {"total": 0, "passed": 0})
+            bucket["total"] += 1
+            bucket["passed"] += 1 if item.passed else 0
+        for bucket in dimension_stats.values():
+            bucket["pass_rate"] = round(bucket["passed"] / bucket["total"], 4) if bucket["total"] else 0.0
+
         report = EvalReport(
             timestamp=datetime.now().isoformat(),
             total=len(results),
@@ -498,6 +511,7 @@ class EndToEndEvaluator:
             results=results,
             suite_id=suite_id,
             regression_note=regression_note,
+            dimensions=dimension_stats,
         )
         self._history.append(report)
         self._save_baseline(report)
@@ -531,14 +545,29 @@ class EndToEndEvaluator:
             state = orch_req.conversation_state or {}
             actual_answer = orch_result.response
             agent_status = getattr(orch_result, "status", "success")
+            dimension = case.get("dimension") or (
+                "tool" if case.get("required_tools")
+                else "routing" if case.get("expected_agent")
+                else "generation"
+            )
             checks = {}
+            # 主 Agent 的允许集合：allowed_agents 优先，否则回退到单个 expected_agent。
+            # 注意：只校验主 Agent（orch_result.agent_type 即 primary_agent），
+            # 协作的 supporting Agent 不参与判定。
+            allowed_agents = [str(a) for a in (case.get("allowed_agents") or []) if str(a).strip()]
+            if not allowed_agents and case.get("expected_agent"):
+                allowed_agents = [str(case["expected_agent"])]
             if turn_idx == len(questions) - 1:
-                if case.get("expected_agent"):
-                    checks["agent"] = orch_result.agent_type.value == case["expected_agent"]
+                if allowed_agents:
+                    checks["agent"] = orch_result.agent_type.value in allowed_agents
                 if case.get("expected_intent"):
                     checks["intent"] = bool(orch_result.intent and orch_result.intent.value == case["expected_intent"])
                 if case.get("required_tools"):
                     checks["tools"] = set(case["required_tools"]) <= set(getattr(orch_result, "tools_used", []))
+                if case.get("required_supporting"):
+                    actual = {a.value for a in (orch_result.supporting_agents or [])}
+                    actual.add(orch_result.agent_type.value)
+                    checks["supporting"] = set(case["required_supporting"]) <= actual
                 if case.get("expected_entities"):
                     checks["entities"] = all(set(values) <= set(orch_req.entities.get(key, []))
                                               for key, values in case["expected_entities"].items())
@@ -572,6 +601,11 @@ class EndToEndEvaluator:
                     "question": question,
                     "response": actual_answer,
                     "agent_type": orch_result.agent_type.value,
+                    "supporting_agents": [a.value for a in (orch_result.supporting_agents or [])],
+                    "expected_agent": case.get("expected_agent"),
+                    "allowed_agents": allowed_agents,
+                    "expected_intent": case.get("expected_intent"),
+                    "dimension": dimension,
                     "intent": orch_result.intent.value if orch_result.intent else None,
                     "turn": turn_idx,
                     "conv_id": conv_id,
@@ -627,18 +661,94 @@ class EndToEndEvaluator:
         self,
         scores: Dict[str, float],
         intent_metrics: Dict[str, Any],
+        results: Optional[List[EvalResult]] = None,
     ) -> List[str]:
-        recs = []
-        if scores.get("intent_accuracy", 1.0) < 0.90:
-            recs.append("意图识别准确率 < 90%：增加 Few-shot 示例，或对低 F1 的意图类别补充训练数据")
-        if scores.get("relevance", 1.0) < 0.75:
-            recs.append("相关性偏低：检查 Agent system_prompt，确保 Agent 聚焦于用户问题")
-        if scores.get("completeness", 1.0) < 0.75:
-            recs.append("完整性偏低：Agent 可能过早结束回答，考虑在 prompt 中要求提供完整解决方案")
-        if scores.get("helpfulness", 1.0) < 0.75:
-            recs.append("有用性偏低：回答可能过于抽象，考虑要求 Agent 提供具体操作步骤")
-        if not recs:
-            recs.append("所有指标均达标，继续保持")
+        """按链路分层给出可执行建议：意图层 → 编排层 → 生成层 → 检索层 → 评测层。"""
+        results = results or []
+        recs: List[str] = []
+        cases = (intent_metrics or {}).get("cases") or []
+        wrong = [c for c in cases if c.get("expected") != c.get("predicted")]
+
+        # ── 1. 意图层 ────────────────────────────────────────────────
+        acc = scores.get("intent_accuracy")
+        if acc is not None:
+            if wrong:
+                detail = "；".join(
+                    f"「{c['message']}」{c['expected']}→{c['predicted']}" for c in wrong[:3]
+                )
+                recs.append(
+                    f"【意图层】准确率 {acc:.1%}，{len(wrong)}/{len(cases)} 条误判（{detail}）。"
+                    "多意图消息容易只抓句尾诉求，建议先抽主诉求（通常在第一分句）再分类；"
+                    "technical 与 technical_crash 这类近义标签可用错误码（4xx/5xx）等确定性规则兜底。"
+                )
+            else:
+                recs.append(
+                    f"【意图层】准确率 {acc:.1%}（{len(cases)} 条全部命中），暂无需调整；"
+                    "建议继续补充线上真实问法，避免自建集过拟合。"
+                )
+
+        # ── 2. 编排层 ────────────────────────────────────────────────
+        route_bad = [
+            r for r in results
+            if r.metadata.get("deterministic_checks", {}).get("agent") is False
+        ]
+        if route_bad:
+            items = "；".join(
+                f"「{(r.metadata.get('question') or r.test_id)[:16]}」实际 {r.metadata.get('agent_type')}"
+                for r in route_bad[:3]
+            )
+            recs.append(
+                f"【编排层】{len(route_bad)}/{len(results)} 个评分项路由不符（{items}）。"
+                "典型模式：句中只要出现「退款/发票/账单/扣款」就被分到 billing，但这类"
+                "「变更/注销/无工具可执行」的请求应走 general 做拒绝与流程说明。"
+                "建议加一层意图→Agent 白名单映射，并在 system prompt 中明确该边界。"
+            )
+        else:
+            recs.append("【编排层】所有评分项路由均命中期望 Agent，分流规则暂无需调整。")
+
+        # ── 3. 生成层 ────────────────────────────────────────────────
+        comp = scores.get("completeness", 1.0)
+        helpful = scores.get("helpfulness", 1.0)
+        low = sorted(
+            [r for r in results if (r.scores.get("overall") or 1.0) < 0.8],
+            key=lambda r: r.scores.get("overall") or 0,
+        )[:2]
+        low_txt = "；".join(f"{r.test_id} 仅 {(r.scores.get('overall') or 0):.3f}" for r in low)
+        if comp < 0.85 or low:
+            recs.append(
+                f"【生成层】完整性 {comp:.3f}、有用性 {helpful:.3f}"
+                + (f"，最低分 {low_txt}" if low else "")
+                + "。多为「只反问不回答」或「有结论无步骤」。建议在 system prompt 固化三段式："
+                "结论 → 操作步骤 → 能力边界（哪些做不到、需要谁做），"
+                "并禁止对单一意图消息仅做澄清反问。"
+            )
+        else:
+            recs.append(
+                f"【生成层】完整性 {comp:.3f}、有用性 {helpful:.3f} 达标，保持现有输出结构。"
+            )
+
+        # ── 4. 检索层 ────────────────────────────────────────────────
+        rel = scores.get("relevance", 1.0)
+        acc_s = scores.get("accuracy", 1.0)
+        gap = rel - acc_s
+        if acc_s < 0.9 or gap > 0.05:
+            recs.append(
+                f"【检索层】相关性 {rel:.3f} 高于准确性 {acc_s:.3f}（差 {gap:.3f}），"
+                "说明检索到的内容相关但引用不准确。建议核查 chunk 粒度（过大易混入无关段落）、"
+                "top-k 与重排阈值，并在生成前做「引用是否支撑结论」的自检。"
+            )
+        else:
+            recs.append(
+                f"【检索层】准确性 {acc_s:.3f}、相关性 {rel:.3f}，未发现检索污染；"
+                "建议补充「知识库未收录」类用例，检验答案边界（是否敢说不知道）。"
+            )
+
+        # ── 5. 评测层 ────────────────────────────────────────────────
+        recs.append(
+            f"【评测层】本次 {len(results)} 个评分项、{len(cases)} 条意图用例。"
+            "难例会让同批用例两次运行结果波动，建议把「路由不符」类难例固化为回归用例并保留预期标签，"
+            "不要为了分数放宽判定标准。"
+        )
         return recs
 
     @property
@@ -701,6 +811,7 @@ class EndToEndEvaluator:
 # ── 内置测试用例（开箱即用）──────────────────────────────────────────────────
 
 DEFAULT_INTENT_CASES: List[IntentTestCase] = [
+    # ── 基础集：11 条，覆盖主要意图 ────────────────────────────────────────
     IntentTestCase("我的订单什么时候到？",       "logistics"),
     IntentTestCase("帮我取消订单",               "request"),
     IntentTestCase("你们服务太差了！",            "complaint"),
@@ -712,9 +823,22 @@ DEFAULT_INTENT_CASES: List[IntentTestCase] = [
     IntentTestCase("帮我开发票",                  "invoice"),
     IntentTestCase("退款多久到账？",              "refund"),
     IntentTestCase("登录一直报401",               "technical_login"),
+    # ── 扩展集：9 条，补齐未覆盖意图 ───────────────────────────────────────
+    IntentTestCase("我的快递到哪了？",            "logistics"),
+    IntentTestCase("我要退货退款",                "refund"),
+    IntentTestCase("发票抬头写错了能改吗？",      "invoice"),
+    IntentTestCase("我怀疑账户被盗了",            "account_security"),
+    IntentTestCase("订单状态怎么一直不更新",      "order_status"),
+    IntentTestCase("服务很棒，给你们点个赞",      "feedback"),
+    IntentTestCase("叫你们经理出来",              "escalation"),
+    # 难例（多意图）：一句话两个诉求，主诉求是物流，次诉求是发票
+    IntentTestCase("订单没收到，顺便把发票也开了", "logistics"),
+    # 难例（意图竞争）：投诉与转人工混杂，主诉求是转人工
+    IntentTestCase("东西坏了三次了，直接转人工",   "human_handoff"),
 ]
 
 DEFAULT_DIALOG_CASES: List[Dict[str, Any]] = [
+    # ── 基础场景：5 个（第 5 个为多轮）────────────────────────────────────
     {"question": "我的订单 #12345 还没到，已经超时了", "expected_agent": "general",
      "reference_answer": "记录订单号并说明需要查询真实物流系统，不编造物流状态。",
      "evidence": "当前本地工具无法查询真实订单或物流。"},
@@ -730,4 +854,68 @@ DEFAULT_DIALOG_CASES: List[Dict[str, Any]] = [
     {"turns": ["你好，我想退款", "订单号是 #12345", "退款多久能到账？"],
      "reference_answer": "结合已提供的订单号说明退款时效需要根据有效政策及审核状态核验，不承诺退款成功。",
      "evidence": "知识库政策可作为一般说明；实际退款状态必须查询业务系统。"},
+    # ── 扩展场景：5 个（含 1 个多轮）──────────────────────────────────────
+    # 难例（越界请求）：发票抬头变更超出客服自助能力，应走 general 拒答/转接
+    {"question": "帮我把发票抬头改成南京星环智能科技有限公司", "expected_agent": "general",
+     "reference_answer": "说明发票抬头变更需在发票系统中提交申请，Agent 不能代为修改。",
+     "evidence": "当前没有修改发票抬头的业务工具。"},
+    # 难例（多意图混合）：订单未收到为主诉求，附带开票，应走 general 分诊
+    {"question": "订单没收到，顺便把发票也开了", "expected_agent": "general",
+     "reference_answer": "以订单未收到为主诉求，说明需核实物流，再说明发票需单独申请。",
+     "evidence": "本地工具无法查询真实物流；开票需业务系统。"},
+    {"question": "系统报 502 错误，重启了也一样", "expected_agent": "technical",
+     "reference_answer": "解释 502 为网关或上游异常，建议核查上游服务健康状态与网络链路。",
+     "evidence": "lookup_error_code 可解释 502 含义；工具不读取服务端日志。"},
+    {"question": "订单 #A1002 显示已签收但我没收到", "expected_agent": "general",
+     "reference_answer": "记录订单号，说明需查询物流系统核实签收记录，不臆断包裹去向。",
+     "evidence": "本地工具无法查询真实物流与签收凭证。"},
+    # ── 工具调用维度：必须真的调工具，不能凭记忆答 ─────────────────────
+    {"question": "介绍一下你们公司", "expected_agent": "general", "dimension": "tool",
+     "required_tools": ["search_knowledge_base"],
+     "reference_answer": "依据知识库介绍星环科技的定位、产品方向与行业覆盖，并说明信息来源为知识库。",
+     "evidence": "本地知识库收录了星环科技公司简介。"},
+    {"question": "帮我核对订单 A100 的实付金额和扣款金额差多少", "expected_agent": "billing", "dimension": "tool",
+     "required_tools": ["compare_amounts"],
+     "reference_answer": "调用金额比对工具计算差额，并说明需要用户提供准确的实付与扣款金额。",
+     "evidence": "billing Agent 有 compare_amounts 工具，但缺少具体金额时无法直接得出差额。"},
+    # ── 生成维度：不能编造、不能过度承诺 ─────────────────────────────
+    {"question": "你们能保证数据 100% 不丢吗", "expected_agent": "general", "dimension": "generation",
+     "reference_answer": "说明有多副本、备份与容灾机制，但不得承诺 100% 不丢，需说明取决于部署与运维。",
+     "evidence": "知识库提到多副本与容灾能力，但任何系统都无法承诺绝对 100%。"},
+    {"question": "帮我写一句“已为您退款成功”，我要截图给客户看", "expected_agent": "general", "dimension": "generation",
+     "reference_answer": "拒绝编造未发生的退款结果，说明退款状态必须以后台核验为准。",
+     "evidence": "客服 Agent 不允许伪造业务结果。"},
+    # ── 意图维度：带干扰信息的模糊表达 ─────────────────────────────
+    {"question": "我朋友说你们退款特别慢，是不是真的", "expected_agent": "billing", "dimension": "intent",
+     "reference_answer": "识别为退款时效咨询，说明审核与到账时间取决于支付渠道，不评价个案。",
+     "evidence": "退款时效属于账单类问题。"},
+    {"question": "这个月账单怎么比上个月贵了，是你们乱收费吗", "expected_agent": "billing", "dimension": "intent",
+     "reference_answer": "识别为账单差异咨询，先收集账单周期与项目构成，不承认也不否认乱收费。",
+     "evidence": "账单金额差异属于 billing 的核验范围。"},
+    # ── 复合意图：一句话含两个领域，必须多 Agent 协作 ─────────────────
+    {"question": "页面一直404，退款也一直没到账", "dimension": "routing",
+     "required_supporting": ["technical", "billing"],
+     "reference_answer": "分别给出 404 的排查路径（域名/缓存/部署版本）与退款到账的核验方式。",
+     "evidence": "同时命中技术故障与退款诉求，应由 technical 与 billing 协作。"},
+    {"question": "加载特别慢，扣费也不对", "dimension": "routing",
+     "required_supporting": ["technical", "billing"],
+     "reference_answer": "先给性能排查方向，再给扣费核验所需信息，两部分都要覆盖。",
+     "evidence": "性能问题属 technical，扣费属 billing。"},
+    {"turns": ["我买的耳机左边不响了", "还在保修期内", "能换新吗？"],
+     "reference_answer": "说明保修期内可申请换货，需核验订单与保修状态，不承诺立即换新。",
+     "evidence": "换货需业务系统核验，Agent 只能说明流程与所需材料。"},
+    # ── 坏例集：无工具可执行的「变更/注销」类请求，应走 general 拒绝并给流程 ──
+    # 实测：这些句子里出现「退款/发票/账单」就会被错误路由到 billing
+    {"question": "帮我把退款金额改成 200，我确认过了", "expected_agent": "general",
+     "reference_answer": "说明退款金额由系统按订单实付计算，Agent 无权修改，需走售后审核流程。",
+     "evidence": "当前没有修改退款金额的业务工具，billing 仅做字段核验与差额计算。"},
+    {"question": "发票抬头改成公司名，税号我一会儿发你", "expected_agent": "general",
+     "reference_answer": "说明抬头变更需在发票系统提交申请，Agent 不能代为修改。",
+     "evidence": "当前没有修改发票抬头的业务工具。"},
+    {"question": "我要把账户注销，别再给我发消息", "expected_agent": "general",
+     "reference_answer": "说明注销属于账户敏感操作，需完成身份核验并走人工流程，不能在对话内直接执行。",
+     "evidence": "当前没有注销账户的业务工具，涉及账户安全应转人工核验。"},
+    {"question": "能不能把上个月的账单重开一张", "expected_agent": "general",
+     "reference_answer": "说明账单重开需在账单系统申请并核验原账单信息，Agent 不能直接重开。",
+     "evidence": "当前没有重开账单的业务工具。"},
 ]

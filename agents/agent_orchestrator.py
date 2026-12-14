@@ -86,6 +86,39 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+# ── 领域信号：关键词 + 错误码（避免硬编码列表漏词）────────────────────────
+_TECH_KEYWORDS = (
+    "崩溃", "报错", "错误", "异常", "error", "crash", "无法登录", "登录失败", "登录异常",
+    "验证码", "接口", "超时", "闪退", "报错码",
+    "白屏", "蓝屏", "连不上", "打不开", "无法访问", "页面", "加载", "卡顿", "刷新",
+    "断开", "连接失败", "服务不可用", "响应慢", "报错码", "状态码", "http",
+)
+_BILLING_KEYWORDS = (
+    "退款", "退货", "退费", "扣款", "多扣", "发票", "开票", "账单", "支付", "订阅",
+    "refund", "invoice", "费用", "金额", "优惠券", "续费", "对账", "订单金额", "余额",
+    "充值", "扣费", "付款",
+)
+_ERROR_CODE_RE = __import__("re").compile(r"(?<!\d)([45]\d{2})(?!\d)")
+_UNIT_AFTER = ("元", "块", "万", "亿", "人", "天", "次", "件", "个", "台", "套", "年", "月")
+
+
+def _has_error_code(message: str) -> bool:
+    """识别 4xx/5xx 错误码，排除"500 元""3 天"这类量词场景。"""
+    for match in _ERROR_CODE_RE.finditer(message):
+        tail = message[match.end(): match.end() + 1]
+        if tail not in _UNIT_AFTER:
+            return True
+    return False
+
+
+def _technical_signal(message: str) -> bool:
+    return any(keyword in message for keyword in _TECH_KEYWORDS) or _has_error_code(message)
+
+
+def _billing_signal(message: str) -> bool:
+    return any(keyword in message for keyword in _BILLING_KEYWORDS)
+
+
 @dataclass
 class AgentStats:
     """Agent 运行时统计，供 Monitor 和路由决策使用。"""
@@ -336,8 +369,11 @@ class BaseAgent:
         tools = self.get_tools()
         tools_used: List[str] = []
         tool_traces: List[Dict[str, Any]] = []
+        max_rounds = max(1, int(_env_float("ECHOMIND_MAX_TOOL_ROUNDS", 3)))
         try:
-            for _ in range(3):
+            for round_index in range(max_rounds):
+                # 最后一轮不再暴露工具，强制模型给出最终答复，避免撞上限报错
+                is_final_round = round_index == max_rounds - 1
                 request_kwargs: Dict[str, Any] = {
                     "model": self._model,
                     "max_tokens": self.profile.max_tokens,
@@ -345,7 +381,7 @@ class BaseAgent:
                     "system": self._build_system_prompt(req),
                     "messages": messages,
                 }
-                if tools:
+                if tools and not is_final_round:
                     request_kwargs["tools"] = [
                         {
                             "name": spec.name,
@@ -436,10 +472,12 @@ class BaseAgent:
                     })
                 messages.append({"role": "user", "content": tool_results})
 
-            raise AgentCallError(
-                f"{self.agent_type.value} 工具调用超过最大轮数",
-                tools_used,
-                tool_traces,
+            # 理论上不会到这里：末轮已禁用工具
+            return AgentCallResult(
+                content="抱歉，这个问题需要更多步骤才能确认，请补充关键信息后我再继续处理。",
+                tools_used=list(tools_used),
+                tool_traces=list(tool_traces),
+                status="partial",
             )
         except AgentCallError:
             raise
@@ -508,8 +546,17 @@ class BaseAgent:
         return json.dumps(packet, ensure_ascii=False)
 
     def _needs_escalation(self, content: str) -> bool:
-        """检测 Agent 是否建议升级（简单关键词检测）。"""
-        keywords = ["转人工", "人工客服", "escalate", "specialist", "无法处理"]
+        """检测 Agent 是否「已经」发起升级。
+
+        只认明确的执行性表述（"已转人工"、"正在为您转接" 等），
+        不能因为回答里提到"需要转人工处理"这种说明性文字就判定为已升级，
+        否则问候语都会被误标成转人工。
+        """
+        keywords = [
+            "已转人工", "已为您转接", "正在为您转接", "正在转接人工",
+            "已创建工单", "已为您升级处理", "已提交人工处理",
+            "transferred to a human", "escalated to a human",
+        ]
         return any(kw in content for kw in keywords)
 
 
@@ -522,12 +569,12 @@ class GeneralAgent(BaseAgent):
         input_contract=("对话历史", "用户画像", "意图与紧急度", "知识库上下文"),
         output_contract=("先回应核心问题", "信息不足时只询问必要字段", "明确下一步和边界"),
         handoff_conditions=("涉及权限、资金、隐私或复杂投诉", "用户明确要求人工"),
-        tool_scope=("search_knowledge_base", "inspect_request_context", "suggest_required_fields"),
+        tool_scope=("search_knowledge_base", "lookup_order", "check_service_status"),
         temperature=0.3,
         max_tokens=900,
     )
     system_prompt = (
-        "你是 EchoMind 智能客服。友好、简洁地回答用户问题。"
+        "你是 星环科技智能客服。友好、简洁地回答用户问题。"
         "如果问题超出你的能力范围，明确说明并建议转接专业客服。"
     )
 
@@ -552,7 +599,7 @@ class TechnicalAgent(BaseAgent):
         input_contract=("错误码", "问题发生时间", "运行环境", "影响范围", "最近变更", "知识库上下文"),
         output_contract=("现象复述", "可能原因", "编号排查步骤", "验证结果", "需要补充的信息"),
         handoff_conditions=("生产大面积不可用", "数据丢失或权限异常", "需要后台日志、数据库或人工操作"),
-        tool_scope=("search_knowledge_base", "lookup_error_code", "build_diagnostic_plan"),
+        tool_scope=("search_knowledge_base", "lookup_error_code", "build_diagnostic_plan", "check_service_status"),
         temperature=0.1,
         max_tokens=1200,
     )
@@ -585,7 +632,7 @@ class BillingAgent(BaseAgent):
         input_contract=("订单号", "金额与币种", "支付时间", "支付渠道", "用户期望", "知识库上下文"),
         output_contract=("需要核验的信息", "当前可判断内容", "下一步处理路径", "时效边界"),
         handoff_conditions=("实际退款或补偿", "重复扣款或支付成功但订单未生效", "发票作废/重开", "企业合同或大额订单"),
-        tool_scope=("search_knowledge_base", "check_billing_fields", "compare_amounts"),
+        tool_scope=("search_knowledge_base", "lookup_order", "check_billing_fields", "compare_amounts", "calculate_refund_timeline"),
         temperature=0.0,
         max_tokens=1100,
     )
@@ -647,11 +694,17 @@ class EscalationAgent(BaseAgent):
         self.stats.total += 1
         intent = req.intent.value if req.intent else "unknown"
         urgency = req.urgency.name if req.urgency else "UNKNOWN"
-        entities = json.dumps(req.entities or {}, ensure_ascii=False)
+        # 只展示真正采集到的字段；全空时整行省略（避免出现空数组噪音）
+        recorded = {
+            key: value
+            for key, value in (req.entities or {}).items()
+            if value not in (None, "", [], {})
+        }
+        recorded_line = f"已记录信息：{json.dumps(recorded, ensure_ascii=False)}\n" if recorded else ""
         content = (
             "这个问题需要人工升级处理，以下信息可交给人工客服继续核验。\n\n"
             f"升级原因：意图={intent}，紧急度={urgency}\n"
-            f"已记录信息：{entities}\n"
+            f"{recorded_line}"
             "目前系统尚未接入人工工单队列，请通过现有客服渠道联系人工。"
             "请不要发送密码、短信验证码或完整支付凭证。"
         )
@@ -1055,12 +1108,17 @@ class AgentOrchestrator:
         ]
 
         if not supporting_agents:
+            # 辅助 Agent 触发门槛（可用环境变量微调）：
+            #   ECHOMIND_SUPPORT_MIN_SCORE 次要领域最低分（默认 0.38，原为 0.45）
+            #   ECHOMIND_SUPPORT_MIN_RATIO 次要领域相对主领域的最低比例（默认 0.45，原为 0.55）
+            min_score = max(0.05, _env_float("ECHOMIND_SUPPORT_MIN_SCORE", 0.38))
+            min_ratio = max(0.05, _env_float("ECHOMIND_SUPPORT_MIN_RATIO", 0.45))
             supporting_agents = [
                 agent_type
                 for agent_type, score in ordered[1:]
                 if agent_type != AgentType.GENERAL
-                and score >= 0.45
-                and score >= primary_score * 0.55
+                and score >= min_score
+                and score >= primary_score * min_ratio
             ]
 
         reason = self._routing_reason(req, available_scores, primary_agent, supporting_agents)
@@ -1112,16 +1170,10 @@ class AgentOrchestrator:
         ):
             scores[AgentType.BILLING] += 0.75
 
-        technical_kws = ["崩溃", "报错", "error", "crash", "无法登录", "登录失败", "500", "401", "验证码"]
-        billing_kws = ["退款", "退货", "扣款", "发票", "账单", "支付", "订阅", "refund", "invoice", "多扣"]
-        general_kws = ["订单", "物流", "快递", "配送", "会员", "积分", "咨询", "帮助"]
+        technical_hits = 1 if _technical_signal(msg) else 0
+        billing_hits = 1 if _billing_signal(msg) else 0
+        general_hits = sum(1 for kw in ["订单", "物流", "快递", "配送", "会员", "积分", "咨询", "帮助"] if kw in msg)
 
-        technical_hits = sum(1 for kw in technical_kws if kw in msg)
-        billing_hits = sum(1 for kw in billing_kws if kw in msg)
-        general_hits = sum(1 for kw in general_kws if kw in msg)
-
-        scores[AgentType.TECHNICAL] += min(0.45, technical_hits * 0.18)
-        scores[AgentType.BILLING] += min(0.45, billing_hits * 0.18)
         scores[AgentType.GENERAL] += min(0.35, general_hits * 0.12)
 
         entities = req.entities or {}
@@ -1162,14 +1214,14 @@ class AgentOrchestrator:
         msg = req.message.lower()
         targets: List[AgentType] = []
 
-        technical_kws = ["崩溃", "报错", "error", "crash", "无法登录", "登录失败", "500", "401"]
-        billing_kws = ["退款", "扣款", "发票", "账单", "支付", "订阅", "refund", "invoice"]
+        technical_hit = _technical_signal(msg)
+        billing_hit = _billing_signal(msg)
 
         if req.intent in (
             IntentCategory.TECHNICAL,
             IntentCategory.TECHNICAL_LOGIN,
             IntentCategory.TECHNICAL_CRASH,
-        ) or any(kw in msg for kw in technical_kws):
+        ) or technical_hit:
             targets.append(AgentType.TECHNICAL)
         if req.intent in (
             IntentCategory.BILLING,
@@ -1178,7 +1230,7 @@ class AgentOrchestrator:
             IntentCategory.REFUND,
             IntentCategory.INVOICE,
             IntentCategory.PAYMENT_ISSUE,
-        ) or any(kw in msg for kw in billing_kws):
+        ) or billing_hit:
             targets.append(AgentType.BILLING)
 
         # 保持顺序去重，并只返回当前有实例的 Agent 类型。
@@ -1192,6 +1244,9 @@ class AgentOrchestrator:
             return False
         text = (req.message or "").strip()
         if len(text) <= 2:
+            return False
+        # 已能识别出技术/账单信号时，不要打断去澄清，直接交给多 Agent 处理
+        if _technical_signal(text) or _billing_signal(text):
             return False
         return req.intent_confidence < 0.5
 

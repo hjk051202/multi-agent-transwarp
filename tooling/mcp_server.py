@@ -11,7 +11,7 @@ from mcp.types import ToolAnnotations
 
 hosts = os.getenv("MCP_ALLOWED_HOSTS", "localhost,localhost:*,127.0.0.1,127.0.0.1:*,echomind,echomind:*,echomind-python,echomind-python:*")
 origins = os.getenv("MCP_ALLOWED_ORIGINS", "http://localhost,http://localhost:*,http://127.0.0.1,http://127.0.0.1:*")
-server = FastMCP("EchoMind Knowledge", stateless_http=True, json_response=True, streamable_http_path="/",
+server = FastMCP("星环科技知识库", stateless_http=True, json_response=True, streamable_http_path="/",
                 transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True,
                     allowed_hosts=[s.strip() for s in hosts.split(",") if s.strip()],
                     allowed_origins=[s.strip() for s in origins.split(",") if s.strip()]))
@@ -31,7 +31,7 @@ class KnowledgeSearchResult(BaseModel):
 
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True))
 async def search_local_knowledge(query: Annotated[str, Field(min_length=1, max_length=2000)], top_k: Annotated[int, Field(ge=1, le=20, strict=True)] = 5) -> KnowledgeSearchResult:
-    """检索 EchoMind 本地客服知识库，返回文档标题、片段和检索分数。"""
+    """检索 星环科技本地客服知识库，返回文档标题、片段和检索分数。"""
     if knowledge_base is None:
         raise ToolError("知识库尚未就绪")
     query = query.strip()

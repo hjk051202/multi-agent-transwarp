@@ -50,6 +50,16 @@ class Message:
     metadata:   Dict[str, Any] = field(default_factory=dict)
 
 
+# 旧品牌名不允许进入画像（改名前的产品名，不代表公司产品）
+_BRAND_ALIASES = ("EchoMind", "ECHOMIND", "echomind")
+
+
+def _sanitize_brand(text: str) -> str:
+    for alias in _BRAND_ALIASES:
+        text = text.replace(alias, "星环科技")
+    return text
+
+
 @dataclass
 class MemoryContext:
     """传给 Agent 的完整上下文。"""
@@ -72,7 +82,7 @@ class MemoryContext:
         if self.relevant_history:
             parts.append("[相关历史]\n" + "\n".join(f"- {self._clean(h)}" for h in self.relevant_history[:3]))
         if self.user_profile:
-            parts.append(f"[用户画像]\n{json.dumps(self.user_profile, ensure_ascii=True)}")
+            parts.append(f"[用户画像]\n{_sanitize_brand(json.dumps(self.user_profile, ensure_ascii=True))}")
         if self.recent_messages:
             parts.append("[最近对话]")
             for m in self.recent_messages[-8:]:
@@ -281,7 +291,7 @@ class MemoryManager:
             profile_data = json.loads(raw[s:e])
 
             doc_id = self._profile_doc_id(user_id)
-            doc_text = self._safe_text(json.dumps(profile_data, ensure_ascii=False))
+            doc_text = _sanitize_brand(self._safe_text(json.dumps(profile_data, ensure_ascii=False)))
 
             # 直接传 documents，让 ChromaDB 内置模型生成 embedding（不依赖 Voyage API）
             await asyncio.to_thread(
@@ -301,6 +311,45 @@ class MemoryManager:
             return False
 
     # ── 读取 ──────────────────────────────────────────────────────────────────
+
+    async def reset_user_memory(self, user_id: str, conv_id: str = "") -> Dict[str, Any]:
+        """清空某个用户的长期记忆（画像 + 情景记忆 + 当前会话工作记忆）。
+
+        用于「新对话」时彻底断开上下文，避免模型继续引用旧话题。
+        """
+        user_id = self._safe_text(user_id)
+        result = {"profile_deleted": 0, "episodic_deleted": 0, "redis_deleted": 0}
+
+        # 1. 用户画像
+        try:
+            self._profile.delete(ids=[self._profile_doc_id(user_id)])
+            result["profile_deleted"] = 1
+        except Exception as ex:
+            logger.warning(f"删除画像失败: {ex}")
+
+        # 2. 情景记忆（按 user_id 过滤）
+        try:
+            existing = await asyncio.to_thread(self._episodic.get, where={"user_id": user_id})
+            ids = existing.get("ids") or []
+            if ids:
+                await asyncio.to_thread(self._episodic.delete, ids=ids)
+                result["episodic_deleted"] = len(ids)
+        except Exception as ex:
+            logger.warning(f"删除情景记忆失败: {ex}")
+
+        # 3. 当前会话的工作记忆 / 摘要 / 状态
+        if conv_id:
+            for key in (self._wm_key(user_id, conv_id),
+                        self._summary_key(user_id, conv_id),
+                        self._state_key(user_id, conv_id)):
+                try:
+                    await self._redis.delete(key)
+                    result["redis_deleted"] += 1
+                except Exception as ex:
+                    logger.warning(f"删除 Redis 键失败 {key}: {ex}")
+
+        logger.info(f"已清空用户记忆: {user_id} -> {result}")
+        return result
 
     async def get_context(self, user_id: str, conv_id: str, query: str = "") -> MemoryContext:
         """

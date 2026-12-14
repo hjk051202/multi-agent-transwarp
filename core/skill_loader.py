@@ -1,5 +1,5 @@
 """
-EchoMind Skill 加载器。
+星环科技 Skill 加载器。
 
 Skill 是一段可热加载的业务能力说明，用来补充 Agent 的 system prompt。
 它适合放置企业话术、处理流程、合规边界、排障 SOP 等需要运营侧快速调整的规则。
@@ -22,6 +22,7 @@ class Skill:
     path: str
     keywords: List[str] = field(default_factory=list)
     agents: List[str] = field(default_factory=list)
+    tools: List[str] = field(default_factory=list)   # 该技能允许使用的工具
     enabled: bool = True
 
     def matches(self, message: str, agent_type: Optional[str] = None) -> bool:
@@ -166,7 +167,7 @@ class SkillManager:
         )
 
         return (
-            "以下是当前请求可用的 EchoMind Skills。"
+            "以下是当前请求可用的 星环科技 Skills。"
             "请优先遵循这些业务规则；如果与系统角色冲突，以系统角色和安全边界为准。\n\n"
             + "\n\n".join(blocks)
         )
@@ -184,7 +185,7 @@ class SkillManager:
         """在控制台输出醒目的 Skill 加载结果，方便启动和热加载时确认生效状态。"""
         lines = [
             "",
-            "================ EchoMind Skills Loaded ================",
+            "================ 星环科技 Skills Loaded ================",
             f"目录: {self.root_dir}",
             f"数量: {len(self._skills)}",
         ]
@@ -248,6 +249,7 @@ class SkillManager:
             path=str(path),
             keywords=self._as_list(raw.get("keywords")),
             agents=[item.lower() for item in self._as_list(raw.get("agents"))],
+            tools=self._as_list(raw.get("tools")),
             enabled=self._as_bool(raw.get("enabled"), default=True),
         )
 
@@ -271,6 +273,7 @@ class SkillManager:
             path=str(path),
             keywords=self._as_list(meta.get("keywords")),
             agents=[item.lower() for item in self._as_list(meta.get("agents"))],
+            tools=self._as_list(meta.get("tools")),
             enabled=self._as_bool(meta.get("enabled"), default=True),
         )
 

@@ -228,6 +228,9 @@ class PerformanceMonitor:
             # 阈值告警
             self._check_threshold("agent_success_rate", sr, agent_key)
             self._check_threshold("agent_avg_ms", ms, agent_key)
+            # 指标恢复后自动关闭历史告警
+            self._resolve_threshold("agent_success_rate", sr, agent_key)
+            self._resolve_threshold("agent_avg_ms", ms, agent_key)
 
             # Prometheus
             if "agent_success_rate" in self._prom:
@@ -245,6 +248,8 @@ class PerformanceMonitor:
 
             self._check_threshold("tool_success_rate", sr, tool_name)
             self._check_threshold("tool_avg_ms", ms, tool_name)
+            self._resolve_threshold("tool_success_rate", sr, tool_name)
+            self._resolve_threshold("tool_avg_ms", ms, tool_name)
 
             if "tool_success_rate" in self._prom:
                 self._prom["tool_success_rate"].labels(tool=tool_name).set(sr)
@@ -281,6 +286,10 @@ class PerformanceMonitor:
         triggered = (operator == "less_than" and value < threshold) or \
                     (operator == "greater_than" and value > threshold)
         if triggered:
+            # 同一指标已有未解决告警时不重复堆积（否则每 10 秒就多一条）
+            key = f"{metric}:{label}"
+            if any(a.metric == key and not a.resolved for a in self._alerts):
+                return
             alert = Alert(
                 severity=severity,
                 metric=f"{metric}:{label}",
@@ -293,6 +302,29 @@ class PerformanceMonitor:
             # 异步发送 Webhook（不阻塞采集循环）
             if self._webhook:
                 asyncio.create_task(self._send_webhook(alert))
+
+    def _resolve_threshold(self, metric: str, value: float, label: str) -> None:
+        """
+        指标恢复正常后自动关闭对应告警。
+
+        没有这一步的话，告警一旦触发就会永久悬挂在 active_alerts 里，
+        即使 Agent 早已恢复健康，界面仍显示旧的 ERROR。
+        """
+        if metric not in self.THRESHOLDS:
+            return
+        threshold, _severity, operator = self.THRESHOLDS[metric]
+        healthy = (operator == "less_than" and value >= threshold) or \
+                  (operator == "greater_than" and value <= threshold)
+        if not healthy:
+            return
+        key = f"{metric}:{label}"
+        for alert in self._alerts:
+            if alert.metric == key and not alert.resolved:
+                alert.resolved = True
+                logger.info(f"告警已恢复: {alert.message}")
+        # 控制列表规模，避免长时间运行无限增长
+        if len(self._alerts) > 200:
+            del self._alerts[:-200]
 
     def _generate_routing_suggestions(self, agent_stats: Dict[str, Any]) -> None:
         """

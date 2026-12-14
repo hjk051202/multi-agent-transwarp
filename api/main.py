@@ -1,5 +1,5 @@
 """
-EchoMind 智能客服系统 — FastAPI 入口
+星环科技智能客服系统 — FastAPI 入口
 
 启动时打印小熊饼干图案。
 所有核心组件在 lifespan 中初始化，通过环境变量配置。
@@ -39,8 +39,8 @@ logger = logging.getLogger(__name__)
 BANNER = r"""
     ʕ•ᴥ•ʔ  ʕ•ᴥ•ʔ  ʕ•ᴥ•ʔ
    ╔══════════════════════╗
-   ║   EchoMind  v2.0     ║
-   ║   智能客服 AI 系统    ║
+   ║  星环科技智能客服      ║
+   ║  v2.0  ·  AI 系统     ║
    ╚══════════════════════╝
     ʕ•ᴥ•ʔ  ʕ•ᴥ•ʔ  ʕ•ᴥ•ʔ
 """
@@ -58,6 +58,8 @@ _profile_updater = None
 _mcp_client = None
 from evaluation.jobs import EvaluationJobs
 _eval_jobs = EvaluationJobs()
+_evolution_jobs = EvaluationJobs(capacity=2)
+_prompt_evolver = None
 
 def _anthropic_cfg() -> Dict[str, Any]:
     key = os.getenv("ANTHROPIC_API_KEY", "")
@@ -82,6 +84,7 @@ async def lifespan(app: FastAPI):
     print(BANNER, flush=True)
 
     from agents.agent_orchestrator import AgentOrchestrator, Request, build_shared_rag_tools
+    from agents.tools import set_tool_manager
     from core.intent_recognizer import IntentRecognizer
     from evaluation.evaluator import EndToEndEvaluator
     from tooling.knowledge_base import KnowledgeBase
@@ -172,6 +175,7 @@ async def lifespan(app: FastAPI):
     mcp_config = pathlib.Path(os.getenv("MCP_SERVERS_CONFIG", str(pathlib.Path(_ROOT) / "config/mcp_servers.json")))
     enabled = os.getenv("MCP_EXTERNAL_ENABLED", "true").lower() in {"1", "true", "yes"}
     _mcp_client = StandardMCPClient(_tool_manager, load_servers(mcp_config) if enabled else [], _refresh_agent_tools)
+    set_tool_manager(_tool_manager)
     _refresh_agent_tools()
     await _mcp_client.start()
 
@@ -201,9 +205,26 @@ async def lifespan(app: FastAPI):
     )
 
     from core.concurrency import ProfileUpdater
+    # 自进化：改内存里的 prompt，重启即恢复
+    global _prompt_evolver
+    try:
+        from evolution.prompt_evolver import PromptEvolver
+        from evaluation.evaluator import DEFAULT_DIALOG_CASES
+        _prompt_evolver = PromptEvolver(
+            eval_orchestrator=_eval_orchestrator,
+            live_orchestrator=_orchestrator,
+            evaluator=_evaluator,
+            client=_evaluator._judge._client,
+            model=_evaluator._judge._model,
+            dialog_cases=DEFAULT_DIALOG_CASES,
+        )
+    except Exception as ex:  # 自进化为可选能力，失败不影响主流程
+        logger.warning(f"自进化模块初始化失败: {ex}")
+        _prompt_evolver = None
+
     _profile_updater = ProfileUpdater(_memory, workers=int(os.getenv("PROFILE_UPDATE_WORKERS", "4")))
     _profile_updater.start()
-    logger.info("EchoMind 已就绪")
+    logger.info("星环科技智能客服已就绪")
     async with standard_mcp_server.session_manager.run():
         try:
             yield
@@ -215,11 +236,11 @@ async def lifespan(app: FastAPI):
             if _memory is not None:
                 await _memory.close()
             configure(None)
-            logger.info("EchoMind 已关闭")
+            logger.info("星环科技智能客服已关闭")
 
 
 def _refresh_agent_tools():
-    from agents.tools import build_shared_rag_tools
+    from agents.tools import build_shared_rag_tools, set_tool_manager
     if _orchestrator is not None and _tool_manager is not None:
         tools = build_shared_rag_tools(_tool_manager)
         if _mcp_client is not None:
@@ -244,7 +265,7 @@ from tooling.mcp_server import http_app as standard_mcp_app, server as standard_
 
 # ── FastAPI ───────────────────────────────────────────────────────────────────
 app = FastAPI(
-    title="EchoMind 智能客服",
+    title="星环科技智能客服",
     version="2.0.0",
     lifespan=lifespan,
     docs_url="/docs",
@@ -620,6 +641,18 @@ async def upload_knowledge(file: UploadFile = File(...)):
         import json as _json
         try:
             docs = _json.loads(text)
+            # 兼容 {"documents": [...]} / {"items": [...]} 这类对象包装
+            if isinstance(docs, dict):
+                for key in ("documents", "items", "data", "docs", "knowledge"):
+                    if isinstance(docs.get(key), list):
+                        docs = docs[key]
+                        break
+                else:
+                    raise HTTPException(
+                        400,
+                        "JSON 文件应为数组格式: [{title, content}, ...]，"
+                        '或使用 {"documents": [{title, content}, ...]}',
+                    )
             if not isinstance(docs, list):
                 raise HTTPException(400, "JSON 文件应为数组格式: [{title, content}, ...]")
         except _json.JSONDecodeError as e:
@@ -656,6 +689,75 @@ async def knowledge_stats():
     return {"total_chunks": await kb.doc_count_async()}
 
 
+class MemoryResetInput(BaseModel):
+    """清空记忆请求。"""
+    user_id: str = Field(default="anonymous")
+    conv_id: str = Field(default="")
+
+
+class DemoFailureInput(BaseModel):
+    """演示用：人为给某个 Agent 制造失败样本。"""
+    agent_type: str = Field(default="technical")
+    failures: int = Field(default=5, ge=1, le=30)
+    reset: bool = Field(default=False)
+
+
+@app.post("/demo/agent-failure")
+async def demo_agent_failure(body: DemoFailureInput):
+    """仅用于演示：给指定 Agent 记 N 次失败，观察降权 → 熔断 → 流量转移。
+
+    可用 ECHOMIND_DEMO_ENABLED=false 关闭。
+    """
+    enabled = os.getenv("ECHOMIND_DEMO_ENABLED", "true").lower() in {"1", "true", "yes"}
+    if not enabled:
+        raise HTTPException(404, "演示接口已关闭")
+    if _orchestrator is None:
+        raise HTTPException(503, "服务未就绪")
+
+    from agents.agent_orchestrator import AgentType
+
+    try:
+        key = AgentType(body.agent_type)
+    except ValueError as ex:
+        raise HTTPException(400, f"未知 Agent 类型: {body.agent_type}") from ex
+
+    agents = (_orchestrator._pool or {}).get(key) or []
+    if not agents:
+        raise HTTPException(404, f"{body.agent_type} 没有可用实例")
+
+    for agent in agents:
+        if body.reset:
+            agent.stats.total = 0
+            agent.stats.success = 0
+            agent.stats.total_ms = 0.0
+            agent.stats.monitor_penalty = 0.0
+            agent.stats.samples.clear()
+            agent.stats.retry_at = 0.0
+        else:
+            for _ in range(body.failures):
+                agent.stats.total += 1
+                agent.stats.total_ms += 800.0
+                agent.stats.record(False, 800.0)
+
+    stats = agents[0].stats
+    return {
+        "agent": body.agent_type,
+        "reset": body.reset,
+        "total": stats.total,
+        "success": stats.success,
+        "success_rate": round(stats.success_rate, 4),
+        "note": "监控每 10 秒扫描一次，届时会算出降权系数并可能触发熔断",
+    }
+
+
+@app.post("/memory/reset")
+async def reset_memory(body: MemoryResetInput):
+    """清空该用户的画像、情景记忆与当前会话工作记忆（用于「新对话」彻底断上下文）。"""
+    if _memory is None:
+        raise HTTPException(503, "记忆模块未就绪")
+    return await _memory.reset_user_memory(body.user_id, body.conv_id)
+
+
 @app.post("/eval/run", status_code=202)
 async def run_eval(body: Optional[EvalRunInput] = None):
     if _evaluator is None:
@@ -665,6 +767,104 @@ async def run_eval(body: Optional[EvalRunInput] = None):
         return _eval_jobs.submit(lambda progress: _execute_eval(snapshot, progress))
     except RuntimeError as ex:
         raise HTTPException(429, str(ex)) from ex
+
+
+class EvolutionInput(BaseModel):
+    """自进化请求。"""
+    agent_type: str = Field(default="general", description="要进化的 Agent 类型")
+    iterations: int = Field(default=1, ge=1, le=3, description="迭代轮数")
+    limit: int = Field(default=4, ge=1, le=10, description="每轮参与评测的用例数")
+
+
+@app.post("/evolution/run", status_code=202)
+async def run_evolution(body: Optional[EvolutionInput] = None):
+    """运行一轮提示词自进化：改写 prompt → 复测 → 采纳或回滚（仅内存）。"""
+    if _prompt_evolver is None:
+        raise HTTPException(503, "自进化模块未就绪")
+    payload = body or EvolutionInput()
+    try:
+        return _evolution_jobs.submit(
+            lambda progress: _prompt_evolver.run(
+                agent_type=payload.agent_type,
+                iterations=payload.iterations,
+                limit=payload.limit,
+                progress=progress,
+            )
+        )
+    except RuntimeError as ex:
+        raise HTTPException(429, str(ex)) from ex
+
+
+class EvolutionRewriteInput(BaseModel):
+    """单轮提示词改写请求。"""
+    agent_type: str = Field(default="general")
+    message: str = Field(default="")
+    response: str = Field(default="")
+    intent: str = Field(default="")
+
+
+@app.post("/evolution/rewrite")
+async def rewrite_prompt(body: EvolutionRewriteInput):
+    """简化版自进化：只根据本次对话改写提示词，不跑评测（仅内存）。"""
+    if _prompt_evolver is None:
+        raise HTTPException(503, "自进化模块未就绪")
+    try:
+        return await _prompt_evolver.rewrite_from_turn(
+            agent_type=body.agent_type,
+            message=body.message,
+            response=body.response,
+            intent=body.intent,
+        )
+    except RuntimeError as ex:
+        raise HTTPException(400, str(ex)) from ex
+
+
+@app.get("/evolution/jobs/{job_id}")
+async def get_evolution_job(job_id: str):
+    job = _evolution_jobs.get(job_id)
+    if job is None:
+        raise HTTPException(404, "自进化任务不存在或已过期")
+    return job
+
+
+@app.get("/evolution/state")
+async def evolution_state():
+    """查看当前内存态 prompt 与历史版本（重启即清空）。"""
+    if _prompt_evolver is None:
+        raise HTTPException(503, "自进化模块未就绪")
+    return _prompt_evolver.state()
+
+
+@app.get("/eval/cases")
+async def get_eval_cases():
+    """返回内置评测用例清单（只读，不触发评测）。"""
+    from evaluation.evaluator import DEFAULT_DIALOG_CASES, DEFAULT_INTENT_CASES
+
+    dialog_cases = []
+    for case in DEFAULT_DIALOG_CASES:
+        turns = case.get("turns")
+        dialog_cases.append({
+            "question": case.get("question"),
+            "turns": list(turns) if isinstance(turns, list) else None,
+            "expected_agent": case.get("expected_agent"),
+            "allowed_agents": case.get("allowed_agents") or [],
+            "required_supporting": case.get("required_supporting") or [],
+            "required_tools": case.get("required_tools") or [],
+            "dimension": case.get("dimension") or (
+                "tool" if case.get("required_tools")
+                else "routing" if (case.get("expected_agent") or case.get("required_supporting"))
+                else "generation"
+            ),
+        })
+
+    return {
+        "total": len(DEFAULT_INTENT_CASES) + len(DEFAULT_DIALOG_CASES),
+        "intent_cases": [
+            {"message": c.message, "expected_intent": c.expected_intent}
+            for c in DEFAULT_INTENT_CASES
+        ],
+        "dialog_cases": dialog_cases,
+    }
 
 
 @app.get("/eval/jobs/{job_id}")
@@ -717,6 +917,7 @@ async def _execute_eval(body: Optional[EvalRunInput] = None, progress=None):
         "total":           report.total,
         "passed":          report.passed,
         "avg_scores":      report.avg_scores,
+        "dimensions":      report.dimensions,
         "regressions":     report.regressions,
         "recommendations": report.recommendations,
         "results": [
@@ -783,7 +984,7 @@ app.mount("/mcp", standard_mcp_app)
 # ── 交互式 CLI ────────────────────────────────────────────────────────────────
 async def _cli():
     print(BANNER)
-    print("EchoMind CLI — 输入 quit 退出\n")
+    print("星环科技智能客服 CLI — 输入 quit 退出\n")
 
     from agents.agent_orchestrator import AgentOrchestrator, Request
     from memory.conversation_memory import MemoryManager, MsgRole
@@ -859,7 +1060,7 @@ async def _cli():
             await mem.add_message(user_id, conv_id, MsgRole.USER, msg)
             await mem.add_message(user_id, conv_id, MsgRole.ASSISTANT, result.response)
 
-            print(f"\nEchoMind [{result.agent_type.value}]: {result.response}\n")
+            print(f"\n星环科技智能客服 [{result.agent_type.value}]: {result.response}\n")
     finally:
         await bridge.close()
         await manager._client.close()

@@ -8,7 +8,7 @@ class Document(BaseModel):
     query: str
     text: str
 
-server = FastMCP('EchoMind Test')
+server = FastMCP('星环科技 Test')
 
 
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
